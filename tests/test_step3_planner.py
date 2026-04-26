@@ -14,7 +14,7 @@ import json
 import pytest
 
 from agent.models import RiskLevel, ExecutionPlan
-from agent.planner import MissingInfoError, plan_from_dict, _parse_plan, HIGH_RISK_TOOLS
+from agent.planner import MissingInfoError, plan, plan_from_dict, _parse_plan, HIGH_RISK_TOOLS
 
 
 # ---------------------------------------------------------------------------
@@ -282,3 +282,40 @@ class TestPlanValidation:
             for step in ep.steps:
                 assert step.tool, "step.tool must not be empty"
                 assert step.description, "step.description must not be empty"
+
+
+class TestMockPlannerFallback:
+
+    def test_mock_planner_handles_vip_renewal_without_api_key(self, monkeypatch):
+        monkeypatch.setenv("USE_MOCK", "true")
+        monkeypatch.delenv("SILICONFLOW_API_KEY", raising=False)
+
+        ep = plan(
+            "Find all contacts tagged VIP and send them the renewal_reminder template with their name filled in."
+        )
+
+        assert ep.summary.startswith("Fetch VIP contacts")
+        assert [step.tool for step in ep.steps] == [
+            "get_message_templates",
+            "get_contacts",
+            "send_template_message",
+        ]
+
+    def test_mock_planner_handles_escalation_without_api_key(self, monkeypatch):
+        monkeypatch.setenv("USE_MOCK", "true")
+        monkeypatch.delenv("SILICONFLOW_API_KEY", raising=False)
+
+        ep = plan("Escalate 6281234567890 to Support and tag the contact as escalated.")
+
+        assert [step.tool for step in ep.steps] == [
+            "get_contact_info",
+            "assign_ticket",
+            "add_tag",
+        ]
+
+    def test_mock_planner_still_requires_api_key_for_unknown_instruction(self, monkeypatch):
+        monkeypatch.setenv("USE_MOCK", "true")
+        monkeypatch.delenv("SILICONFLOW_API_KEY", raising=False)
+
+        with pytest.raises(EnvironmentError, match="SILICONFLOW_API_KEY is not set"):
+            plan("Create a brand new contact for Alice in Singapore.")

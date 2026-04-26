@@ -32,6 +32,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = build_parser().parse_args()
+    print("Planning instruction...")
 
     try:
         execution_plan = plan(args.instruction)
@@ -43,6 +44,7 @@ def main() -> int:
         return 1
 
     try:
+        print("Planner ready. Preparing client...")
         client = get_client()
         result = execute_sync(
             execution_plan,
@@ -55,3 +57,7 @@ def main() -> int:
         return 1
 
     return 0 if result.failed == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
