@@ -45,6 +45,7 @@ class Operator(BaseModel):
 
 class RiskLevel(str, Enum):
     LOW = "low"        # read-only or single-contact write
+    MEDIUM = "medium"  # non-destructive write to one/few targets
     HIGH = "high"      # destructive or bulk (>100 contacts)
 
 

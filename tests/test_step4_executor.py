@@ -241,6 +241,23 @@ class TestErrorHandling:
 
 
 class TestHighRiskGating:
+    def test_medium_risk_step_skipped_when_not_confirmed(self):
+        plan = make_plan(
+            step(
+                "send_session_message",
+                id="message_contact",
+                risk=RiskLevel.MEDIUM,
+                whatsapp_number="6281111111111",
+                message_text="Hello",
+            ),
+            step("get_operators", id="operators"),
+        )
+
+        result = run(execute(plan, CLIENT, auto_confirm=False))
+
+        assert result.results[0].status == StepStatus.SKIPPED
+        assert result.results[1].status == StepStatus.SUCCESS
+
     def test_high_risk_step_skipped_when_not_confirmed(self):
         plan = make_plan(
             step("get_message_templates", id="templates"),

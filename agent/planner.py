@@ -25,6 +25,16 @@ HIGH_RISK_TOOLS = {
     "remove_tag",
 }
 
+MEDIUM_RISK_TOOLS = {
+    "add_contact",
+    "update_contact_attributes",
+    "add_tag",
+    "send_session_message",
+    "send_template_message",
+    "assign_operator",
+    "assign_ticket",
+}
+
 LOCAL_PLAN_HINT = (
     "USE_MOCK=true only affects WATI execution. Planning arbitrary instructions "
     "still requires SiliconFlow."
@@ -66,7 +76,7 @@ Return ONLY a JSON object in this exact shape:
       "foreach": "{{ optional expression that resolves to a list }}",
       "continue_on_error": false,
       "description": "plain English explanation",
-      "risk": "low"
+      "risk": "low | medium | high"
     }}
   ]
 }}
@@ -82,12 +92,133 @@ Rules:
 5. Use "foreach" when one instruction should apply to each contact from a prior step.
 6. For fan-out operations over many contacts, set continue_on_error=true.
 7. Mark send_broadcast_to_segment and remove_tag as high risk.
-8. Use template parameter names body_1, body_2, etc.
-9. If information is missing or the request cannot be fulfilled with the
+8. Mark non-destructive write actions like add_tag, send_template_message,
+   send_session_message, add_contact, update_contact_attributes, assign_operator,
+   and assign_ticket as medium risk unless there is a clear reason they are low.
+9. Use template parameter names body_1, body_2, etc.
+10. If information is missing or the request cannot be fulfilled with the
    available tools, do NOT guess. Return plain text starting with
    "MISSING_INFO:" followed by a single clear question.
-10. Do not include markdown fences or commentary.
+11. Do not include markdown fences or commentary.
 """
+
+FEW_SHOT_MESSAGES = [
+    {
+        "role": "user",
+        "content": "Find all contacts tagged VIP and send them the renewal_reminder template with their name filled in.",
+    },
+    {
+        "role": "assistant",
+        "content": json.dumps(
+            {
+                "summary": "Fetch VIP contacts and send renewal_reminder to each contact",
+                "steps": [
+                    {
+                        "id": "load_templates",
+                        "tool": "get_message_templates",
+                        "params": {},
+                        "description": "Verify that renewal_reminder exists and inspect its parameters",
+                        "risk": "low",
+                    },
+                    {
+                        "id": "load_vip_contacts",
+                        "tool": "get_contacts",
+                        "params": {"tag": "VIP"},
+                        "description": "Fetch contacts tagged VIP",
+                        "risk": "low",
+                    },
+                    {
+                        "id": "send_renewal_template",
+                        "tool": "send_template_message",
+                        "foreach": "{{ steps.load_vip_contacts.result }}",
+                        "continue_on_error": True,
+                        "params": {
+                            "whatsapp_number": "{{ item.wAid }}",
+                            "template_name": "renewal_reminder",
+                            "broadcast_name": "vip_renewal_batch",
+                            "parameters": [{"name": "body_1", "value": "{{ item.fullName }}"}],
+                        },
+                        "description": "Send renewal_reminder to each VIP contact using the contact name",
+                        "risk": "medium",
+                    },
+                ],
+            }
+        ),
+    },
+    {
+        "role": "user",
+        "content": "Escalate 6281234567890 to Support and tag the contact as escalated.",
+    },
+    {
+        "role": "assistant",
+        "content": json.dumps(
+            {
+                "summary": "Escalate contact 6281234567890 to Support and tag as escalated",
+                "steps": [
+                    {
+                        "id": "lookup_contact",
+                        "tool": "get_contact_info",
+                        "params": {"whatsapp_number": "6281234567890"},
+                        "description": "Fetch the contact to verify the number exists",
+                        "risk": "low",
+                    },
+                    {
+                        "id": "assign_support_ticket",
+                        "tool": "assign_ticket",
+                        "params": {
+                            "whatsapp_number": "{{ steps.lookup_contact.result.wAid }}",
+                            "team_name": "Support",
+                        },
+                        "description": "Assign the conversation to the Support team",
+                        "risk": "medium",
+                    },
+                    {
+                        "id": "tag_escalated",
+                        "tool": "add_tag",
+                        "params": {
+                            "whatsapp_number": "{{ steps.lookup_contact.result.wAid }}",
+                            "tag": "escalated",
+                        },
+                        "description": "Tag the same contact as escalated",
+                        "risk": "medium",
+                    },
+                ],
+            }
+        ),
+    },
+    {
+        "role": "user",
+        "content": "Send the flash_sale template to the Jakarta contacts segment.",
+    },
+    {
+        "role": "assistant",
+        "content": json.dumps(
+            {
+                "summary": "Send flash_sale broadcast to the Jakarta contacts segment",
+                "steps": [
+                    {
+                        "id": "load_templates",
+                        "tool": "get_message_templates",
+                        "params": {},
+                        "description": "Verify that the flash_sale template exists",
+                        "risk": "low",
+                    },
+                    {
+                        "id": "broadcast_flash_sale",
+                        "tool": "send_broadcast_to_segment",
+                        "params": {
+                            "template_name": "flash_sale",
+                            "broadcast_name": "flash_sale_jakarta_april",
+                            "segment_name": "jakarta_contacts",
+                        },
+                        "description": "Broadcast flash_sale to the Jakarta segment",
+                        "risk": "high",
+                    },
+                ],
+            }
+        ),
+    },
+]
 
 
 class MissingInfoError(Exception):
@@ -109,6 +240,7 @@ def _call_siliconflow(instruction: str) -> str:
         model=os.getenv("SILICONFLOW_MODEL", "Qwen/Qwen2.5-72B-Instruct"),
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},
+            *FEW_SHOT_MESSAGES,
             {"role": "user", "content": instruction},
         ],
         temperature=0,
@@ -175,7 +307,7 @@ def _build_mock_plan(instruction: str) -> dict[str, Any] | None:
                         ],
                     },
                     "description": "Send renewal_reminder to each VIP contact using the contact name",
-                    "risk": "low",
+                    "risk": "medium",
                 },
             ],
         }
@@ -206,7 +338,7 @@ def _build_mock_plan(instruction: str) -> dict[str, Any] | None:
                         "team_name": "Support",
                     },
                     "description": "Assign the conversation to the Support team",
-                    "risk": "low",
+                    "risk": "medium",
                 },
                 {
                     "id": "tag_escalated",
@@ -216,7 +348,7 @@ def _build_mock_plan(instruction: str) -> dict[str, Any] | None:
                         "tag": "escalated",
                     },
                     "description": "Tag the same contact as escalated",
-                    "risk": "low",
+                    "risk": "medium",
                 },
             ],
         }
@@ -276,7 +408,12 @@ def _parse_plan(raw: str) -> ExecutionPlan:
         step_id = _unique_step_id(step_id, seen_ids)
 
         raw_risk = raw_step.get("risk", "low")
-        risk = RiskLevel.HIGH if tool in HIGH_RISK_TOOLS else RiskLevel(raw_risk)
+        if tool in HIGH_RISK_TOOLS:
+            risk = RiskLevel.HIGH
+        elif tool in MEDIUM_RISK_TOOLS:
+            risk = RiskLevel.MEDIUM if raw_risk == "low" else RiskLevel(raw_risk)
+        else:
+            risk = RiskLevel(raw_risk)
 
         steps.append(
             PlanStep(

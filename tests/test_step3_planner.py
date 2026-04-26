@@ -147,6 +147,7 @@ class TestMockPlannerFallback:
             "send_template_message",
         ]
         assert ep.steps[2].foreach == "{{ steps.load_vip_contacts.result }}"
+        assert ep.steps[2].risk == RiskLevel.MEDIUM
 
     def test_arbitrary_instruction_without_api_key_still_errors(self, monkeypatch):
         monkeypatch.setenv("USE_MOCK", "true")

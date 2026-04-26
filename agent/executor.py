@@ -35,6 +35,7 @@ console = Console()
 logger = logging.getLogger(__name__)
 RATE_LIMIT_RETRIES = 3
 EXPR_PATTERN = re.compile(r"\{\{\s*(.+?)\s*\}\}")
+RESULT_PREVIEW_MAX_LINES = 10
 
 
 def _print_explain_plan(plan: ExecutionPlan, dry_run: bool = False) -> None:
@@ -58,7 +59,12 @@ def _print_explain_plan(plan: ExecutionPlan, dry_run: bool = False) -> None:
     table.add_column("Risk", justify="center", width=8)
 
     for i, step in enumerate(plan.steps, start=1):
-        risk_label = "[red]HIGH[/red]" if step.risk == RiskLevel.HIGH else "[green]low[/green]"
+        if step.risk == RiskLevel.HIGH:
+            risk_label = "[red]HIGH[/red]"
+        elif step.risk == RiskLevel.MEDIUM:
+            risk_label = "[yellow]medium[/yellow]"
+        else:
+            risk_label = "[green]low[/green]"
         scope = f"foreach {step.foreach}" if step.foreach else "once"
         table.add_row(str(i), step.id or f"step_{i}", step.tool, step.description, scope, risk_label)
 
@@ -79,10 +85,26 @@ def _print_step_running(i: int, step: PlanStep, iteration_index: int | None, tot
 def _print_step_result(result: StepResult) -> None:
     if result.status == StepStatus.SUCCESS:
         console.print("    [green]done[/green]")
+        if result.data is not None:
+            for line in _preview_lines(result.data):
+                console.print(f"      {line}")
     elif result.status == StepStatus.FAILED:
         console.print(f"    [red]failed[/red]: {result.error}")
     else:
         console.print("    [yellow]skipped[/yellow]")
+
+
+def _preview_lines(data: Any) -> list[str]:
+    if isinstance(data, str):
+        lines = data.splitlines() or [data]
+    else:
+        lines = json.dumps(data, ensure_ascii=False, indent=2, default=str).splitlines()
+
+    if len(lines) <= RESULT_PREVIEW_MAX_LINES:
+        return lines
+
+    remaining = len(lines) - RESULT_PREVIEW_MAX_LINES
+    return [*lines[:RESULT_PREVIEW_MAX_LINES], f"... ({remaining} more lines)"]
 
 
 def _print_summary(result: ExecutionResult) -> None:
@@ -144,7 +166,8 @@ def _collect_missing_params(step: PlanStep) -> list[str]:
 
 
 def _confirm(step: PlanStep, iteration_count: int) -> bool:
-    header = f"\n  [bold red]High-risk action:[/bold red] [bold]{step.tool}[/bold]\n"
+    risk_label = "High-risk" if step.risk == RiskLevel.HIGH else "Medium-risk"
+    header = f"\n  [bold red]{risk_label} action:[/bold red] [bold]{step.tool}[/bold]\n"
     scope = f"  This step will run {iteration_count} time(s).\n" if iteration_count > 1 else ""
     console.print(header + f"  {step.description}\n{scope}  Params: {step.params}\n")
     try:
@@ -323,7 +346,7 @@ async def execute(
             _print_step_result(step_result)
             continue
 
-        if step.risk == RiskLevel.HIGH and not auto_confirm:
+        if step.risk in {RiskLevel.MEDIUM, RiskLevel.HIGH} and not auto_confirm:
             preview_scope = scopes[0] if scopes else {"index": 0}
             preview_step = step.model_copy(deep=True)
             preview_step.id = step_id
