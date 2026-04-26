@@ -37,7 +37,7 @@ MEDIUM_RISK_TOOLS = {
 
 LOCAL_PLAN_HINT = (
     "USE_MOCK=true only affects WATI execution. Planning arbitrary instructions "
-    "still requires SiliconFlow."
+    "still requires a planner LLM provider such as Gemini or SiliconFlow."
 )
 
 
@@ -259,6 +259,94 @@ def _call_siliconflow(instruction: str) -> str:
     return data["choices"][0]["message"].get("content") or '{"summary":"","steps":[]}'
 
 
+def _gemini_model_path(model: str) -> str:
+    return model if model.startswith("models/") else f"models/{model}"
+
+
+def _call_gemini(instruction: str) -> str:
+    base_url = os.getenv("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+    timeout = float(os.getenv("GEMINI_TIMEOUT_SECONDS", "30"))
+    model = _gemini_model_path(os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite"))
+    payload = {
+        "systemInstruction": {
+            "parts": [{"text": SYSTEM_PROMPT}],
+        },
+        "contents": [
+            *[
+                {
+                    "role": "model" if message["role"] == "assistant" else "user",
+                    "parts": [{"text": message["content"]}],
+                }
+                for message in FEW_SHOT_MESSAGES
+            ],
+            {
+                "role": "user",
+                "parts": [{"text": instruction}],
+            },
+        ],
+        "generationConfig": {
+            "temperature": 0,
+            "maxOutputTokens": 2048,
+        },
+    }
+    headers = {
+        "x-goog-api-key": os.environ["GEMINI_API_KEY"],
+        "Content-Type": "application/json",
+    }
+
+    with httpx.Client(timeout=timeout) as client:
+        response = client.post(
+            f"{base_url}/{model}:generateContent",
+            headers=headers,
+            json=payload,
+        )
+        response.raise_for_status()
+
+    data = response.json()
+    candidates = data.get("candidates", [])
+    if not candidates:
+        return '{"summary":"","steps":[]}'
+
+    parts = candidates[0].get("content", {}).get("parts", [])
+    text_parts = [part.get("text", "") for part in parts if part.get("text")]
+    return "\n".join(text_parts).strip() or '{"summary":"","steps":[]}'
+
+
+def _planner_provider() -> str:
+    provider = os.getenv("PLANNER_PROVIDER")
+    if provider:
+        return provider.strip().lower()
+
+    if os.getenv("GEMINI_API_KEY"):
+        return "gemini"
+
+    return "siliconflow"
+
+
+def _require_planner_credentials(provider: str) -> None:
+    if provider == "gemini":
+        if not os.getenv("GEMINI_API_KEY"):
+            raise EnvironmentError(f"GEMINI_API_KEY is not set. {LOCAL_PLAN_HINT}")
+        return
+
+    if provider == "siliconflow":
+        if not os.getenv("SILICONFLOW_API_KEY"):
+            raise EnvironmentError(f"SILICONFLOW_API_KEY is not set. {LOCAL_PLAN_HINT}")
+        return
+
+    raise EnvironmentError(
+        "Unsupported PLANNER_PROVIDER. Use 'gemini' or 'siliconflow'."
+    )
+
+
+def _call_planner_provider(provider: str, instruction: str) -> str:
+    if provider == "gemini":
+        return _call_gemini(instruction)
+    if provider == "siliconflow":
+        return _call_siliconflow(instruction)
+    raise EnvironmentError("Unsupported PLANNER_PROVIDER. Use 'gemini' or 'siliconflow'.")
+
+
 def _slugify_step_id(value: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9_]+", "_", value).strip("_").lower()
     return slug or "step"
@@ -450,10 +538,10 @@ def plan(instruction: str) -> ExecutionPlan:
         if mock_plan is not None:
             return plan_from_dict(mock_plan)
 
-    if not os.getenv("SILICONFLOW_API_KEY"):
-        raise EnvironmentError(f"SILICONFLOW_API_KEY is not set. {LOCAL_PLAN_HINT}")
+    provider = _planner_provider()
+    _require_planner_credentials(provider)
 
-    raw = _call_siliconflow(instruction)
+    raw = _call_planner_provider(provider, instruction)
     return _parse_plan(raw)
 
 
