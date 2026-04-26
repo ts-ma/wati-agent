@@ -5,7 +5,14 @@ import json
 import pytest
 
 from agent.models import ExecutionPlan, RiskLevel
-from agent.planner import HIGH_RISK_TOOLS, MissingInfoError, _parse_plan, plan, plan_from_dict
+from agent.planner import (
+    HIGH_RISK_TOOLS,
+    MissingInfoError,
+    _parse_plan,
+    _planner_provider,
+    plan,
+    plan_from_dict,
+)
 
 
 PLAN_VIP_RENEWAL = {
@@ -135,6 +142,7 @@ class TestValidation:
 class TestMockPlannerFallback:
     def test_mock_fallback_returns_stateful_plan(self, monkeypatch):
         monkeypatch.setenv("USE_MOCK", "true")
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
         monkeypatch.delenv("SILICONFLOW_API_KEY", raising=False)
 
         ep = plan(
@@ -151,7 +159,23 @@ class TestMockPlannerFallback:
 
     def test_arbitrary_instruction_without_api_key_still_errors(self, monkeypatch):
         monkeypatch.setenv("USE_MOCK", "true")
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
         monkeypatch.delenv("SILICONFLOW_API_KEY", raising=False)
 
-        with pytest.raises(EnvironmentError, match="SILICONFLOW_API_KEY is not set"):
+        with pytest.raises(EnvironmentError, match="planner LLM provider|GEMINI_API_KEY is not set"):
             plan("Create a new contact named Alice in Singapore and then tag them as lead.")
+
+
+class TestPlannerProviderSelection:
+    def test_defaults_to_gemini_when_key_exists(self, monkeypatch):
+        monkeypatch.delenv("PLANNER_PROVIDER", raising=False)
+        monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+        monkeypatch.delenv("SILICONFLOW_API_KEY", raising=False)
+
+        assert _planner_provider() == "gemini"
+
+    def test_respects_explicit_provider(self, monkeypatch):
+        monkeypatch.setenv("PLANNER_PROVIDER", "siliconflow")
+        monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+
+        assert _planner_provider() == "siliconflow"

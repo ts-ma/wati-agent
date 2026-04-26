@@ -350,7 +350,15 @@ async def execute(
             preview_scope = scopes[0] if scopes else {"index": 0}
             preview_step = step.model_copy(deep=True)
             preview_step.id = step_id
-            preview_step.params = _resolve_value(step.params, state, preview_scope)
+            try:
+                preview_step.params = _resolve_value(step.params, state, preview_scope)
+            except Exception as exc:
+                step_result = StepResult(step=preview_step, status=StepStatus.FAILED, error=str(exc))
+                result.results.append(step_result)
+                _store_step_state(state, step_id, step, [], [{"error": str(exc)}])
+                failed = True
+                _print_step_result(step_result)
+                continue
             if not _confirm(preview_step, len(scopes)):
                 skipped_result = StepResult(step=preview_step, status=StepStatus.SKIPPED)
                 result.results.append(skipped_result)
@@ -371,7 +379,29 @@ async def execute(
         for scope_index, scope in enumerate(scopes):
             resolved_step = step.model_copy(deep=True)
             resolved_step.id = step_id
-            resolved_step.params = _resolve_value(step.params, state, scope)
+            try:
+                resolved_step.params = _resolve_value(step.params, state, scope)
+            except Exception as exc:
+                step_result = StepResult(
+                    step=resolved_step,
+                    status=StepStatus.FAILED,
+                    error=str(exc),
+                    iteration_index=scope.get("index") if step.foreach else None,
+                    iteration_item=scope.get("item"),
+                )
+                failures.append(
+                    {
+                        "iteration_index": scope.get("index") if step.foreach else None,
+                        "item": scope.get("item"),
+                        "error": str(exc),
+                    }
+                )
+                result.results.append(step_result)
+                _print_step_result(step_result)
+                if not step.continue_on_error:
+                    failed = True
+                    break
+                continue
 
             missing = _missing_params(resolved_step)
             if missing and prompt_for_missing:
