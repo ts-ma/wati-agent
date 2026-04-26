@@ -13,7 +13,7 @@ import re
 from typing import Any
 
 from dotenv import load_dotenv
-from openai import OpenAI
+import httpx
 
 from agent.models import ExecutionPlan, PlanStep, RiskLevel
 from agent.tools import TOOLS, get_tool_names
@@ -230,23 +230,33 @@ class MissingInfoError(Exception):
 
 
 def _call_siliconflow(instruction: str) -> str:
-    client = OpenAI(
-        api_key=os.environ["SILICONFLOW_API_KEY"],
-        base_url=os.getenv("SILICONFLOW_BASE_URL", "https://api.siliconflow.com/v1"),
-        timeout=float(os.getenv("SILICONFLOW_TIMEOUT_SECONDS", "30")),
-    )
-
-    response = client.chat.completions.create(
-        model=os.getenv("SILICONFLOW_MODEL", "Qwen/Qwen2.5-72B-Instruct"),
-        messages=[
+    base_url = os.getenv("SILICONFLOW_BASE_URL", "https://api.siliconflow.com/v1").rstrip("/")
+    timeout = float(os.getenv("SILICONFLOW_TIMEOUT_SECONDS", "30"))
+    payload = {
+        "model": os.getenv("SILICONFLOW_MODEL", "Qwen/Qwen2.5-72B-Instruct"),
+        "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             *FEW_SHOT_MESSAGES,
             {"role": "user", "content": instruction},
         ],
-        temperature=0,
-        max_tokens=2048,
-    )
-    return response.choices[0].message.content or '{"summary":"","steps":[]}'
+        "temperature": 0,
+        "max_tokens": 2048,
+    }
+    headers = {
+        "Authorization": f"Bearer {os.environ['SILICONFLOW_API_KEY']}",
+        "Content-Type": "application/json",
+    }
+
+    with httpx.Client(timeout=timeout) as client:
+        response = client.post(
+            f"{base_url}/chat/completions",
+            headers=headers,
+            json=payload,
+        )
+        response.raise_for_status()
+
+    data = response.json()
+    return data["choices"][0]["message"].get("content") or '{"summary":"","steps":[]}'
 
 
 def _slugify_step_id(value: str) -> str:
