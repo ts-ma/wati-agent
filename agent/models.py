@@ -57,8 +57,11 @@ class PlanStep(BaseModel):
     `description`— human-readable explanation shown in dry-run / explain-plan
     `risk`       — HIGH steps require user confirmation before execution
     """
+    id: str = ""
     tool: str
     params: dict[str, Any] = Field(default_factory=dict)
+    foreach: str | None = None
+    continue_on_error: bool = False
     description: str
     risk: RiskLevel = RiskLevel.LOW
 
@@ -84,12 +87,15 @@ class StepResult(BaseModel):
     status: StepStatus
     data: Any = None       # API response payload (may be None on failure)
     error: str = ""        # Error message if status is FAILED
+    iteration_index: int | None = None
+    iteration_item: Any = None
 
 
 class ExecutionResult(BaseModel):
     """Full outcome of running an ExecutionPlan."""
     plan: ExecutionPlan
     results: list[StepResult] = Field(default_factory=list)
+    state: dict[str, Any] = Field(default_factory=dict)
 
     @property
     def succeeded(self) -> int:

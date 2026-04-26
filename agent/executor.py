@@ -1,17 +1,8 @@
 """
-Executor — runs an ExecutionPlan against a WatiClient.
+Execution engine for stateful WATI plans.
 
-Responsibilities (directly from §2C and §2D of the assignment):
-- Print an "explain plan" table before doing anything (Product Sense)
-- --dry-run mode: show the plan and stop, no API calls made
-- Gate HIGH-risk steps with a user confirmation prompt (§2C: "confirming destructive actions")
-- Run steps sequentially; on failure record the error and skip remaining steps
-- Return a full ExecutionResult with per-step outcomes and a summary
-
-Architecture note:
-  The executor knows nothing about the LLM. It only receives an ExecutionPlan
-  (produced by the planner) and a WatiClient (real or mock). The separation
-  is explicit and testable.
+The executor understands step ordering, dry-run preview, parameter prompting,
+high-risk confirmations, basic rate-limit retries, and dataflow between steps.
 """
 
 from __future__ import annotations
@@ -19,13 +10,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from typing import Any
 
 import httpx
-from rich.console import Console
-from rich.table import Table
 from rich import box
+from rich.console import Console
 from rich.panel import Panel
+from rich.table import Table
 from rich.text import Text
 
 from agent.models import (
@@ -42,17 +34,13 @@ from wati.client import WatiClient
 console = Console()
 logger = logging.getLogger(__name__)
 RATE_LIMIT_RETRIES = 3
+EXPR_PATTERN = re.compile(r"\{\{\s*(.+?)\s*\}\}")
 
-
-# ---------------------------------------------------------------------------
-# Display helpers
-# ---------------------------------------------------------------------------
 
 def _print_explain_plan(plan: ExecutionPlan, dry_run: bool = False) -> None:
-    """Print the plan table the user sees before execution (or in dry-run)."""
-    title = f"[bold]Execution plan[/bold] — {plan.summary}"
+    title = f"[bold]Execution plan[/bold] - {plan.summary}"
     if dry_run:
-        title += "  [yellow](dry-run — no API calls will be made)[/yellow]"
+        title += "  [yellow](dry-run - no API calls will be made)[/yellow]"
 
     table = Table(
         box=box.ROUNDED,
@@ -63,49 +51,57 @@ def _print_explain_plan(plan: ExecutionPlan, dry_run: bool = False) -> None:
         expand=True,
     )
     table.add_column("#", style="dim", width=3, justify="right")
-    table.add_column("Tool", style="bold white", min_width=28)
+    table.add_column("Step ID", style="bold white", min_width=18)
+    table.add_column("Tool", style="bold white", min_width=24)
     table.add_column("Description")
+    table.add_column("Scope", width=24)
     table.add_column("Risk", justify="center", width=8)
 
     for i, step in enumerate(plan.steps, start=1):
-        risk_label = (
-            "[red]HIGH[/red]" if step.risk == RiskLevel.HIGH else "[green]low[/green]"
-        )
-        table.add_row(str(i), step.tool, step.description, risk_label)
+        risk_label = "[red]HIGH[/red]" if step.risk == RiskLevel.HIGH else "[green]low[/green]"
+        scope = f"foreach {step.foreach}" if step.foreach else "once"
+        table.add_row(str(i), step.id or f"step_{i}", step.tool, step.description, scope, risk_label)
 
     console.print()
     console.print(table)
     console.print()
 
 
-def _print_step_running(i: int, step: PlanStep) -> None:
-    console.print(f"  [cyan]▶[/cyan] Step {i}: [bold]{step.tool}[/bold] — {step.description}")
+def _print_step_running(i: int, step: PlanStep, iteration_index: int | None, total: int) -> None:
+    iteration_label = ""
+    if iteration_index is not None:
+        iteration_label = f" [{iteration_index + 1}/{total}]"
+    console.print(
+        f"  [cyan]>[/cyan] Step {i}{iteration_label}: [bold]{step.tool}[/bold] - {step.description}"
+    )
 
 
 def _print_step_result(result: StepResult) -> None:
     if result.status == StepStatus.SUCCESS:
-        console.print(f"    [green]✓[/green] Done")
+        console.print("    [green]done[/green]")
     elif result.status == StepStatus.FAILED:
-        console.print(f"    [red]✗[/red] Failed: {result.error}")
+        console.print(f"    [red]failed[/red]: {result.error}")
     else:
-        console.print(f"    [yellow]–[/yellow] Skipped")
+        console.print("    [yellow]skipped[/yellow]")
 
 
 def _print_summary(result: ExecutionResult) -> None:
     if result.all_ok:
-        console.print(Panel(
-            f"[green bold]All {result.succeeded} step(s) completed successfully.[/green bold]",
-            title="Done",
-            border_style="green",
-        ))
+        console.print(
+            Panel(
+                f"[green bold]All {result.succeeded} execution(s) completed successfully.[/green bold]",
+                title="Done",
+                border_style="green",
+            )
+        )
     else:
         msg = Text()
-        msg.append(f"✓ {result.succeeded} succeeded", style="green")
+        msg.append(f"{result.succeeded} succeeded", style="green")
         msg.append("   ")
-        msg.append(f"✗ {result.failed} failed", style="red")
+        msg.append(f"{result.failed} failed", style="red")
         if result.skipped:
             msg.append("   ")
-            msg.append(f"– {result.skipped} skipped", style="yellow")
+            msg.append(f"{result.skipped} skipped", style="yellow")
         console.print(Panel(msg, title="Result", border_style="red"))
 
 
@@ -147,38 +143,116 @@ def _collect_missing_params(step: PlanStep) -> list[str]:
     return _missing_params(step)
 
 
-# ---------------------------------------------------------------------------
-# Confirmation prompt (for HIGH-risk steps)
-# ---------------------------------------------------------------------------
-
-def _confirm(step: PlanStep) -> bool:
-    """
-    Ask the user to confirm a HIGH-risk step before executing it.
-    Returns True if confirmed, False if rejected.
-    """
-    console.print(
-        f"\n  [bold red]⚠  High-risk action:[/bold red] [bold]{step.tool}[/bold]\n"
-        f"  {step.description}\n"
-        f"  Params: {step.params}\n"
-    )
+def _confirm(step: PlanStep, iteration_count: int) -> bool:
+    header = f"\n  [bold red]High-risk action:[/bold red] [bold]{step.tool}[/bold]\n"
+    scope = f"  This step will run {iteration_count} time(s).\n" if iteration_count > 1 else ""
+    console.print(header + f"  {step.description}\n{scope}  Params: {step.params}\n")
     try:
         answer = input("  Proceed? (y/n): ").strip().lower()
     except (EOFError, KeyboardInterrupt, OSError):
-        # Non-interactive environment (e.g. tests) — default to reject
-        console.print("  [yellow]Non-interactive mode — skipping high-risk step.[/yellow]")
+        console.print("  [yellow]Non-interactive mode - skipping high-risk step.[/yellow]")
         return False
     return answer == "y"
 
 
-# ---------------------------------------------------------------------------
-# Core executor
-# ---------------------------------------------------------------------------
+def _lookup_path(value: Any, path: str) -> Any:
+    current = value
+    for match in re.finditer(r"([A-Za-z_][A-Za-z0-9_]*)|\[(\d+)\]", path):
+        key, index = match.groups()
+        if key is not None:
+            if isinstance(current, dict):
+                current = current[key]
+            else:
+                current = getattr(current, key)
+        else:
+            current = current[int(index)]
+    return current
+
+
+def _resolve_expression(expr: str, state: dict[str, Any], local_scope: dict[str, Any]) -> Any:
+    expr = expr.strip()
+    if expr == "item":
+        return local_scope["item"]
+    if expr == "index":
+        return local_scope["index"]
+    if expr.startswith("item."):
+        return _lookup_path(local_scope["item"], expr[len("item.") :])
+    if expr.startswith("steps."):
+        remainder = expr[len("steps.") :]
+        step_id, _, path = remainder.partition(".")
+        if step_id not in state:
+            raise KeyError(f"Unknown step reference: {step_id}")
+        base = state[step_id]
+        return _lookup_path(base, path) if path else base
+    raise KeyError(f"Unsupported expression: {expr}")
+
+
+def _resolve_value(value: Any, state: dict[str, Any], local_scope: dict[str, Any]) -> Any:
+    if isinstance(value, str):
+        full_match = EXPR_PATTERN.fullmatch(value)
+        if full_match:
+            return _resolve_expression(full_match.group(1), state, local_scope)
+
+        def replace(match: re.Match[str]) -> str:
+            resolved = _resolve_expression(match.group(1), state, local_scope)
+            return "" if resolved is None else str(resolved)
+
+        return EXPR_PATTERN.sub(replace, value)
+
+    if isinstance(value, list):
+        return [_resolve_value(item, state, local_scope) for item in value]
+
+    if isinstance(value, dict):
+        return {key: _resolve_value(item, state, local_scope) for key, item in value.items()}
+
+    return value
+
+
+def _iteration_scopes(step: PlanStep, state: dict[str, Any]) -> list[dict[str, Any]]:
+    if not step.foreach:
+        return [{"index": 0}]
+
+    resolved = _resolve_value(step.foreach, state, {})
+    if resolved is None:
+        return []
+    if not isinstance(resolved, list):
+        raise TypeError(f"Step {step.id or step.tool} foreach must resolve to a list.")
+    return [{"item": item, "index": index} for index, item in enumerate(resolved)]
+
+
+def _store_step_state(
+    state: dict[str, Any],
+    step_id: str,
+    step: PlanStep,
+    successes: list[Any],
+    failures: list[dict[str, Any]],
+    skipped: bool = False,
+) -> None:
+    if skipped:
+        status = StepStatus.SKIPPED.value
+    elif failures:
+        status = StepStatus.FAILED.value
+    else:
+        status = StepStatus.SUCCESS.value
+
+    result_value: Any
+    if step.foreach:
+        result_value = successes
+    else:
+        result_value = successes[0] if successes else None
+
+    state[step_id] = {
+        "id": step_id,
+        "tool": step.tool,
+        "status": status,
+        "result": result_value,
+        "results": successes,
+        "failures": failures,
+        "description": step.description,
+    }
+
 
 async def _run_step(client: WatiClient, step: PlanStep) -> Any:
-    """
-    Dispatch a single plan step to the WatiClient.
-    Calls client.<tool_name>(**params) dynamically.
-    """
     method = getattr(client, step.tool, None)
     if method is None:
         raise AttributeError(f"WatiClient has no method '{step.tool}'")
@@ -199,7 +273,7 @@ async def _run_step_with_retry(client: WatiClient, step: PlanStep) -> Any:
         except Exception as exc:
             if not _is_rate_limit_error(exc) or attempt == RATE_LIMIT_RETRIES - 1:
                 raise
-            wait_seconds = 2 ** attempt
+            wait_seconds = 2**attempt
             logger.warning(
                 "Step '%s' hit rate limit on attempt %s/%s. Retrying in %ss.",
                 step.tool,
@@ -218,83 +292,132 @@ async def execute(
     auto_confirm: bool = False,
     prompt_for_missing: bool = True,
 ) -> ExecutionResult:
-    """
-    Run an ExecutionPlan against a WatiClient.
-
-    Args:
-        plan:         The plan produced by the planner.
-        client:       A WatiClient instance (real or mock).
-        dry_run:      If True, print the plan and return without making any API calls.
-        auto_confirm: If True, skip confirmation prompts (used in tests).
-
-    Returns:
-        ExecutionResult with per-step outcomes.
-    """
     _print_explain_plan(plan, dry_run=dry_run)
 
     result = ExecutionResult(plan=plan)
 
     if dry_run:
-        # In dry-run we populate results as SKIPPED so callers can inspect the plan
         for step in plan.steps:
             result.results.append(StepResult(step=step, status=StepStatus.SKIPPED))
         return result
 
     failed = False
+    state: dict[str, Any] = {}
+
     for i, step in enumerate(plan.steps, start=1):
+        step_id = step.id or f"step_{i}"
+
         if failed:
-            result.results.append(StepResult(step=step, status=StepStatus.SKIPPED))
+            skipped_result = StepResult(step=step, status=StepStatus.SKIPPED)
+            result.results.append(skipped_result)
+            _store_step_state(state, step_id, step, [], [], skipped=True)
             continue
 
-        # Gate high-risk steps unless auto_confirm is set (e.g. in tests)
-        missing = _missing_params(step)
-        if missing:
-            if prompt_for_missing:
-                missing = _collect_missing_params(step)
-            if missing:
-                failed = True
-                step_result = StepResult(
-                    step=step,
-                    status=StepStatus.FAILED,
-                    error=f"Missing required parameters: {', '.join(missing)}",
-                )
-                result.results.append(step_result)
-                logger.error(
-                    "Step %s (%s) failed before execution because parameters were missing: %s",
-                    i,
-                    step.tool,
-                    ", ".join(missing),
-                )
-                _print_step_result(step_result)
-                continue
+        try:
+            scopes = _iteration_scopes(step, state)
+        except Exception as exc:
+            step_result = StepResult(step=step, status=StepStatus.FAILED, error=str(exc))
+            result.results.append(step_result)
+            _store_step_state(state, step_id, step, [], [{"error": str(exc)}])
+            failed = True
+            _print_step_result(step_result)
+            continue
 
         if step.risk == RiskLevel.HIGH and not auto_confirm:
-            confirmed = _confirm(step)
-            if not confirmed:
-                console.print(f"  [yellow]—[/yellow] Step {i} cancelled by user.")
-                result.results.append(
-                    StepResult(step=step, status=StepStatus.SKIPPED)
-                )
-                # Don't fail the whole plan — just skip this step
+            preview_scope = scopes[0] if scopes else {"index": 0}
+            preview_step = step.model_copy(deep=True)
+            preview_step.id = step_id
+            preview_step.params = _resolve_value(step.params, state, preview_scope)
+            if not _confirm(preview_step, len(scopes)):
+                skipped_result = StepResult(step=preview_step, status=StepStatus.SKIPPED)
+                result.results.append(skipped_result)
+                _store_step_state(state, step_id, step, [], [], skipped=True)
+                console.print(f"  [yellow]Step {i} cancelled by user.[/yellow]")
                 continue
 
-        _print_step_running(i, step)
+        if step.foreach and not scopes:
+            empty_result = StepResult(step=step, status=StepStatus.SUCCESS, data=[])
+            result.results.append(empty_result)
+            _store_step_state(state, step_id, step, [], [])
+            _print_step_result(empty_result)
+            continue
 
-        try:
-            data = await _run_step_with_retry(client, step)
-            step_result = StepResult(step=step, status=StepStatus.SUCCESS, data=data)
-        except Exception as exc:
-            step_result = StepResult(
-                step=step,
-                status=StepStatus.FAILED,
-                error=str(exc),
-            )
+        successes: list[Any] = []
+        failures: list[dict[str, Any]] = []
+
+        for scope_index, scope in enumerate(scopes):
+            resolved_step = step.model_copy(deep=True)
+            resolved_step.id = step_id
+            resolved_step.params = _resolve_value(step.params, state, scope)
+
+            missing = _missing_params(resolved_step)
+            if missing and prompt_for_missing:
+                missing = _collect_missing_params(resolved_step)
+
+            if missing:
+                step_result = StepResult(
+                    step=resolved_step,
+                    status=StepStatus.FAILED,
+                    error=f"Missing required parameters: {', '.join(missing)}",
+                    iteration_index=scope.get("index") if step.foreach else None,
+                    iteration_item=scope.get("item"),
+                )
+                result.results.append(step_result)
+                failures.append(
+                    {
+                        "iteration_index": scope.get("index") if step.foreach else None,
+                        "item": scope.get("item"),
+                        "error": step_result.error,
+                    }
+                )
+                _print_step_result(step_result)
+                if not step.continue_on_error:
+                    failed = True
+                    break
+                continue
+
+            _print_step_running(i, resolved_step, scope.get("index") if step.foreach else None, len(scopes))
+
+            try:
+                data = await _run_step_with_retry(client, resolved_step)
+                step_result = StepResult(
+                    step=resolved_step,
+                    status=StepStatus.SUCCESS,
+                    data=data,
+                    iteration_index=scope.get("index") if step.foreach else None,
+                    iteration_item=scope.get("item"),
+                )
+                successes.append(data)
+            except Exception as exc:
+                step_result = StepResult(
+                    step=resolved_step,
+                    status=StepStatus.FAILED,
+                    error=str(exc),
+                    iteration_index=scope.get("index") if step.foreach else None,
+                    iteration_item=scope.get("item"),
+                )
+                failures.append(
+                    {
+                        "iteration_index": scope.get("index") if step.foreach else None,
+                        "item": scope.get("item"),
+                        "error": str(exc),
+                    }
+                )
+                logger.exception("Step %s (%s) failed.", i, step.tool)
+                if not step.continue_on_error:
+                    failed = True
+
+            result.results.append(step_result)
+            _print_step_result(step_result)
+
+            if failed:
+                break
+
+        _store_step_state(state, step_id, step, successes, failures)
+        if failures and not step.continue_on_error:
             failed = True
-            logger.exception("Step %s (%s) failed.", i, step.tool)
 
-        result.results.append(step_result)
-        _print_step_result(step_result)
-
+    result.state = state
     console.print()
     _print_summary(result)
     return result
@@ -308,7 +431,6 @@ def execute_sync(
     auto_confirm: bool = False,
     prompt_for_missing: bool = True,
 ) -> ExecutionResult:
-    """Synchronous wrapper around execute() for use in CLI entry points."""
     return asyncio.run(
         execute(
             plan,
