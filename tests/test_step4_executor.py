@@ -11,7 +11,9 @@ Run with:
 from __future__ import annotations
 
 import asyncio
+import builtins
 import pytest
+import httpx
 
 from agent.executor import execute
 from agent.models import (
@@ -22,6 +24,7 @@ from agent.models import (
     StepStatus,
 )
 from wati.mock_client import MockWatiClient
+from wati.client import WatiClient
 
 
 # ---------------------------------------------------------------------------
@@ -257,6 +260,84 @@ class TestErrorHandling:
         plan = make_plan(bad_step)
         result = run(execute(plan, CLIENT, auto_confirm=True))
         assert result.results[0].status == StepStatus.FAILED
+
+    def test_missing_required_parameters_fail_cleanly_without_prompt(self):
+        plan = make_plan(step(
+            "send_template_message",
+            whatsapp_number="6281111111111",
+            template_name="renewal_reminder",
+            parameters=[{"name": "body_1", "value": "Andi"}],
+        ))
+        result = run(execute(plan, CLIENT, auto_confirm=True, prompt_for_missing=False))
+        assert result.results[0].status == StepStatus.FAILED
+        assert "broadcast_name" in result.results[0].error
+
+    def test_missing_required_parameters_can_be_prompted(self, monkeypatch):
+        monkeypatch.setattr(builtins, "input", lambda _: "vip_renewal_batch_prompted")
+        plan = make_plan(step(
+            "send_template_message",
+            whatsapp_number="6281111111111",
+            template_name="renewal_reminder",
+            parameters=[{"name": "body_1", "value": "Andi"}],
+        ))
+        result = run(execute(plan, CLIENT, auto_confirm=True))
+        assert result.results[0].status == StepStatus.SUCCESS
+        assert result.results[0].step.params["broadcast_name"] == "vip_renewal_batch_prompted"
+
+    def test_rate_limit_retries_then_succeeds(self):
+        request = httpx.Request("POST", "https://example.com/test")
+        response = httpx.Response(429, request=request)
+
+        class RetryClient(WatiClient):
+            def __init__(self):
+                self.calls = 0
+
+            async def get_contacts(self, tag=None, page_size=20, page_number=1):
+                self.calls += 1
+                if self.calls < 3:
+                    raise httpx.HTTPStatusError("rate limited", request=request, response=response)
+                return [{"wAid": "6281111111111"}]
+
+            async def get_contact_info(self, whatsapp_number): raise NotImplementedError
+            async def add_contact(self, whatsapp_number, name, custom_params=None): raise NotImplementedError
+            async def update_contact_attributes(self, whatsapp_number, custom_params): raise NotImplementedError
+            async def add_tag(self, whatsapp_number, tag): raise NotImplementedError
+            async def remove_tag(self, whatsapp_number, tag_name): raise NotImplementedError
+            async def send_session_message(self, whatsapp_number, message_text): raise NotImplementedError
+            async def send_template_message(self, whatsapp_number, template_name, broadcast_name, parameters): raise NotImplementedError
+            async def get_message_templates(self, page_size=20, page_number=1): raise NotImplementedError
+            async def send_broadcast_to_segment(self, template_name, broadcast_name, segment_name): raise NotImplementedError
+            async def get_operators(self): raise NotImplementedError
+            async def assign_operator(self, whatsapp_number, email): raise NotImplementedError
+            async def assign_ticket(self, whatsapp_number, team_name): raise NotImplementedError
+
+        result = run(execute(make_plan(step("get_contacts", tag="VIP")), RetryClient(), auto_confirm=True))
+        assert result.results[0].status == StepStatus.SUCCESS
+
+    def test_rate_limit_exhaustion_marks_step_failed(self):
+        request = httpx.Request("POST", "https://example.com/test")
+        response = httpx.Response(429, request=request)
+
+        class AlwaysRateLimitedClient(WatiClient):
+            async def get_contacts(self, tag=None, page_size=20, page_number=1):
+                raise httpx.HTTPStatusError("rate limited", request=request, response=response)
+
+            async def get_contact_info(self, whatsapp_number): raise NotImplementedError
+            async def add_contact(self, whatsapp_number, name, custom_params=None): raise NotImplementedError
+            async def update_contact_attributes(self, whatsapp_number, custom_params): raise NotImplementedError
+            async def add_tag(self, whatsapp_number, tag): raise NotImplementedError
+            async def remove_tag(self, whatsapp_number, tag_name): raise NotImplementedError
+            async def send_session_message(self, whatsapp_number, message_text): raise NotImplementedError
+            async def send_template_message(self, whatsapp_number, template_name, broadcast_name, parameters): raise NotImplementedError
+            async def get_message_templates(self, page_size=20, page_number=1): raise NotImplementedError
+            async def send_broadcast_to_segment(self, template_name, broadcast_name, segment_name): raise NotImplementedError
+            async def get_operators(self): raise NotImplementedError
+            async def assign_operator(self, whatsapp_number, email): raise NotImplementedError
+            async def assign_ticket(self, whatsapp_number, team_name): raise NotImplementedError
+
+        result = run(execute(make_plan(step("get_contacts", tag="VIP")), AlwaysRateLimitedClient(), auto_confirm=True))
+        assert result.results[0].status == StepStatus.FAILED
+        assert "429" in result.results[0].error.lower() or "rate" in result.results[0].error.lower()
 
 
 # ===========================================================================
