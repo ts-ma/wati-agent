@@ -291,3 +291,16 @@ TOOLS: list[dict] = [
 def get_tool_names() -> list[str]:
     """Return all tool names — used by the executor to validate plan steps."""
     return [t["name"] for t in TOOLS]
+
+
+def get_tool_definition(name: str) -> dict:
+    """Return a tool definition by name."""
+    for tool in TOOLS:
+        if tool["name"] == name:
+            return tool
+    raise KeyError(f"Unknown tool definition: {name}")
+
+
+def get_required_params(name: str) -> list[str]:
+    """Return the list of required top-level parameters for a tool."""
+    return list(get_tool_definition(name)["input_schema"].get("required", []))

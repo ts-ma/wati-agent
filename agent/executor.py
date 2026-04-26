@@ -17,8 +17,11 @@ Architecture note:
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 from typing import Any
 
+import httpx
 from rich.console import Console
 from rich.table import Table
 from rich import box
@@ -33,9 +36,12 @@ from agent.models import (
     StepResult,
     StepStatus,
 )
+from agent.tools import get_required_params
 from wati.client import WatiClient
 
 console = Console()
+logger = logging.getLogger(__name__)
+RATE_LIMIT_RETRIES = 3
 
 
 # ---------------------------------------------------------------------------
@@ -103,6 +109,44 @@ def _print_summary(result: ExecutionResult) -> None:
         console.print(Panel(msg, title="Result", border_style="red"))
 
 
+def _is_missing(value: Any) -> bool:
+    return value is None or value == ""
+
+
+def _missing_params(step: PlanStep) -> list[str]:
+    try:
+        required_params = get_required_params(step.tool)
+    except KeyError:
+        return []
+    return [name for name in required_params if _is_missing(step.params.get(name))]
+
+
+def _parse_prompt_value(raw: str) -> Any:
+    stripped = raw.strip()
+    if not stripped:
+        return stripped
+    if stripped[0] in "[{":
+        try:
+            return json.loads(stripped)
+        except json.JSONDecodeError:
+            return stripped
+    return stripped
+
+
+def _collect_missing_params(step: PlanStep) -> list[str]:
+    missing = _missing_params(step)
+    for name in missing:
+        console.print(
+            f"  [yellow]?[/yellow] Missing required parameter for [bold]{step.tool}[/bold]: {name}"
+        )
+        try:
+            answer = input(f"  Enter value for {name}: ")
+        except (EOFError, KeyboardInterrupt, OSError):
+            return _missing_params(step)
+        step.params[name] = _parse_prompt_value(answer)
+    return _missing_params(step)
+
+
 # ---------------------------------------------------------------------------
 # Confirmation prompt (for HIGH-risk steps)
 # ---------------------------------------------------------------------------
@@ -119,7 +163,7 @@ def _confirm(step: PlanStep) -> bool:
     )
     try:
         answer = input("  Proceed? (y/n): ").strip().lower()
-    except (EOFError, KeyboardInterrupt):
+    except (EOFError, KeyboardInterrupt, OSError):
         # Non-interactive environment (e.g. tests) — default to reject
         console.print("  [yellow]Non-interactive mode — skipping high-risk step.[/yellow]")
         return False
@@ -141,12 +185,38 @@ async def _run_step(client: WatiClient, step: PlanStep) -> Any:
     return await method(**step.params)
 
 
+def _is_rate_limit_error(exc: Exception) -> bool:
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        return exc.response.status_code == 429
+    status_code = getattr(exc, "status_code", None)
+    return status_code == 429 or "429" in str(exc)
+
+
+async def _run_step_with_retry(client: WatiClient, step: PlanStep) -> Any:
+    for attempt in range(RATE_LIMIT_RETRIES):
+        try:
+            return await _run_step(client, step)
+        except Exception as exc:
+            if not _is_rate_limit_error(exc) or attempt == RATE_LIMIT_RETRIES - 1:
+                raise
+            wait_seconds = 2 ** attempt
+            logger.warning(
+                "Step '%s' hit rate limit on attempt %s/%s. Retrying in %ss.",
+                step.tool,
+                attempt + 1,
+                RATE_LIMIT_RETRIES,
+                wait_seconds,
+            )
+            await asyncio.sleep(wait_seconds)
+
+
 async def execute(
     plan: ExecutionPlan,
     client: WatiClient,
     *,
     dry_run: bool = False,
     auto_confirm: bool = False,
+    prompt_for_missing: bool = True,
 ) -> ExecutionResult:
     """
     Run an ExecutionPlan against a WatiClient.
@@ -177,10 +247,31 @@ async def execute(
             continue
 
         # Gate high-risk steps unless auto_confirm is set (e.g. in tests)
+        missing = _missing_params(step)
+        if missing:
+            if prompt_for_missing:
+                missing = _collect_missing_params(step)
+            if missing:
+                failed = True
+                step_result = StepResult(
+                    step=step,
+                    status=StepStatus.FAILED,
+                    error=f"Missing required parameters: {', '.join(missing)}",
+                )
+                result.results.append(step_result)
+                logger.error(
+                    "Step %s (%s) failed before execution because parameters were missing: %s",
+                    i,
+                    step.tool,
+                    ", ".join(missing),
+                )
+                _print_step_result(step_result)
+                continue
+
         if step.risk == RiskLevel.HIGH and not auto_confirm:
             confirmed = _confirm(step)
             if not confirmed:
-                console.print(f"  [yellow]–[/yellow] Step {i} cancelled by user.")
+                console.print(f"  [yellow]—[/yellow] Step {i} cancelled by user.")
                 result.results.append(
                     StepResult(step=step, status=StepStatus.SKIPPED)
                 )
@@ -190,7 +281,7 @@ async def execute(
         _print_step_running(i, step)
 
         try:
-            data = await _run_step(client, step)
+            data = await _run_step_with_retry(client, step)
             step_result = StepResult(step=step, status=StepStatus.SUCCESS, data=data)
         except Exception as exc:
             step_result = StepResult(
@@ -199,6 +290,7 @@ async def execute(
                 error=str(exc),
             )
             failed = True
+            logger.exception("Step %s (%s) failed.", i, step.tool)
 
         result.results.append(step_result)
         _print_step_result(step_result)
@@ -214,6 +306,15 @@ def execute_sync(
     *,
     dry_run: bool = False,
     auto_confirm: bool = False,
+    prompt_for_missing: bool = True,
 ) -> ExecutionResult:
     """Synchronous wrapper around execute() for use in CLI entry points."""
-    return asyncio.run(execute(plan, client, dry_run=dry_run, auto_confirm=auto_confirm))
+    return asyncio.run(
+        execute(
+            plan,
+            client,
+            dry_run=dry_run,
+            auto_confirm=auto_confirm,
+            prompt_for_missing=prompt_for_missing,
+        )
+    )
